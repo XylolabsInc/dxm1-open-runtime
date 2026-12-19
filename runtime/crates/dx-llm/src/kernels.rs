@@ -1035,7 +1035,7 @@ pub(crate) fn attend_q8_slice(
         return;
     }
     let scale = 1.0f32 / (head_dim as f32).sqrt();
-    attend_q8_ring_scaled(qs, k, ks, v, vs, positions, positions - 1, positions, head_dim, scale, probs, out);
+    attend_q8_ring_scaled(qs, k, ks, v, vs, positions, positions - 1, positions, head_dim, scale, true, probs, out);
 }
 
 /// Grouped FP32-KV causal attention over one KV head's head-major ring buffer
@@ -1154,6 +1154,25 @@ fn unpack_i8_slice(src: &[i8], dst: &mut [f32]) {
     }
 }
 
+#[inline]
+fn softmax_ring_in_place(p: &mut [f32], fast: bool) {
+    if fast {
+        crate::host_simd::softmax_fast_in_place(p);
+        return;
+    }
+    let high = p.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut sum = 0.0f32;
+    for x in p.iter_mut() {
+        let e = (*x - high).exp();
+        *x = e;
+        sum += e;
+    }
+    let inv = 1.0 / sum;
+    for x in p.iter_mut() {
+        *x *= inv;
+    }
+}
+
 /// Grouped per-row symmetric INT8-KV causal attention over one KV head's ring buffer
 /// `[slots, head_dim]` with explicit `scale`, covering the last `min(pos + 1, window)` entries.
 /// Keeps queries in FP32 and unpacks 4 INT8 K/V rows once into L1 buffers reused across every
@@ -1170,6 +1189,7 @@ pub(crate) fn attend_q8_ring_scaled(
     window: usize,
     head_dim: usize,
     scale: f32,
+    fast: bool,
     probs: &mut [f32],
     out: &mut [f32],
 ) {
@@ -1236,7 +1256,7 @@ pub(crate) fn attend_q8_ring_scaled(
     }
     for qh in 0..group {
         let p = &mut probs[qh * count..(qh + 1) * count];
-        crate::host_simd::softmax_fast_in_place(p);
+        softmax_ring_in_place(p, fast);
         for (pv, &sv) in p[..first].iter_mut().zip(&vs[ring_start..ring_start + first]) {
             *pv *= sv;
         }
@@ -1291,6 +1311,7 @@ pub(crate) fn attend_bf16_ring_scaled(
     window: usize,
     head_dim: usize,
     scale: f32,
+    fast: bool,
     probs: &mut [f32],
     out: &mut [f32],
 ) {
@@ -1354,7 +1375,7 @@ pub(crate) fn attend_bf16_ring_scaled(
         score_span(0, first, second);
     }
     for qh in 0..group {
-        crate::host_simd::softmax_fast_in_place(&mut probs[qh * count..(qh + 1) * count]);
+        softmax_ring_in_place(&mut probs[qh * count..(qh + 1) * count], fast);
     }
     out.fill(0.0);
     let mut accum_span = |base_slot: usize, src_off: usize, len: usize| {
@@ -2257,11 +2278,13 @@ mod tests {
             }
             let mut out_bf16 = vec![0.0f32; group * hd];
             let mut p_bf16 = vec![0.0f32; group * count];
-            attend_bf16_ring_scaled(&q, &k_bf16, &v_bf16, slots, pos, window, hd, scale, &mut p_bf16, &mut out_bf16);
+            attend_bf16_ring_scaled(
+                &q, &k_bf16, &v_bf16, slots, pos, window, hd, scale, true, &mut p_bf16, &mut out_bf16,
+            );
             let mut out_i8 = vec![0.0f32; group * hd];
             let mut p_i8 = vec![0.0f32; group * count];
             attend_q8_ring_scaled(
-                &q, &k_i8, &ks, &v_i8, &vs, slots, pos, window, hd, scale, &mut p_i8, &mut out_i8,
+                &q, &k_i8, &ks, &v_i8, &vs, slots, pos, window, hd, scale, true, &mut p_i8, &mut out_i8,
             );
             let max_bf16 = out_ref.iter().zip(&out_bf16).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
             let max_i8 = out_ref.iter().zip(&out_i8).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
@@ -2294,5 +2317,61 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn ring_kernels_hd_gt_512_heap_path_and_exact_softmax() {
+        let (hd, group, slots, window, pos) = (576usize, 2usize, 6usize, 6usize, 9usize);
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let count = (pos + 1).min(window);
+        let q: Vec<f32> = (0..group * hd).map(|i| (((i * 7 + 3) % 29) as f32 - 14.0) * 0.05).collect();
+        let mut k_fp32 = vec![0.0f32; slots * hd];
+        let mut v_fp32 = vec![0.0f32; slots * hd];
+        let mut k_bf16 = vec![0u16; slots * hd];
+        let mut v_bf16 = vec![0u16; slots * hd];
+        let mut k_i8 = vec![0i8; slots * hd];
+        let mut v_i8 = vec![0i8; slots * hd];
+        let mut ks = vec![0.0f32; slots];
+        let mut vs = vec![0.0f32; slots];
+        for t in 0..=pos {
+            let slot = t % slots;
+            let kr: Vec<f32> = (0..hd).map(|i| (((i * 11 + t * 5) % 31) as f32 - 15.0) * 0.05).collect();
+            let vr: Vec<f32> = (0..hd).map(|i| (((i * 13 + t * 3) % 27) as f32 - 13.0) * 0.05).collect();
+            k_fp32[slot * hd..(slot + 1) * hd].copy_from_slice(&kr);
+            v_fp32[slot * hd..(slot + 1) * hd].copy_from_slice(&vr);
+            for j in 0..hd {
+                k_bf16[slot * hd + j] = f32_to_bf16(kr[j]);
+                v_bf16[slot * hd + j] = f32_to_bf16(vr[j]);
+            }
+            ks[slot] = quant_row_i8(&kr, &mut k_i8[slot * hd..(slot + 1) * hd]);
+            vs[slot] = quant_row_i8(&vr, &mut v_i8[slot * hd..(slot + 1) * hd]);
+        }
+        let mut out_ref = vec![0.0f32; group * hd];
+        let mut p_ref = vec![0.0f32; count];
+        for g in 0..group {
+            crate::vlm::math::attend(
+                &q[g * hd..(g + 1) * hd],
+                &k_fp32,
+                &v_fp32,
+                hd,
+                slots,
+                pos,
+                window,
+                scale,
+                &mut p_ref,
+                &mut out_ref[g * hd..(g + 1) * hd],
+            );
+        }
+        let mut out_bf16 = vec![0.0f32; group * hd];
+        let mut out_i8 = vec![0.0f32; group * hd];
+        let mut probs = vec![0.0f32; group * count];
+        attend_bf16_ring_scaled(&q, &k_bf16, &v_bf16, slots, pos, window, hd, scale, false, &mut probs, &mut out_bf16);
+        attend_q8_ring_scaled(
+            &q, &k_i8, &ks, &v_i8, &vs, slots, pos, window, hd, scale, false, &mut probs, &mut out_i8,
+        );
+        let max_bf16 = out_ref.iter().zip(&out_bf16).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let max_i8 = out_ref.iter().zip(&out_i8).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_bf16 < 3e-3, "hd=576 bf16 max_err={max_bf16}");
+        assert!(max_i8 < 1.5e-2, "hd=576 int8 max_err={max_i8}");
     }
 }

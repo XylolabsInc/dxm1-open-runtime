@@ -18,7 +18,7 @@ Legacy ioctl `0x40184400` takes a 24-byte envelope pointing to 120-byte request 
 
 Driver 3.2.2 ABI 4 adds `FAST_CAPS_V2`, `EXEC_SUBMIT`/`EXEC_WAIT`, and `EXEC_CHAIN` (up to 4 MiB coherent window, optional polled SG, chaining), exposed via `dx_uapi::Device` and `Submitted`. An in-flight guard (`Device::in_flight`, `Session::is_in_flight`) rejects overlapping submissions and direct buffer access until completion.
 
-`Session` defaults to synchronous execution (`EXEC_SYNC`/`EXEC_BATCH`, `DEFAULT_ASYNC_REAP = false`) on all driver versions. Callers can opt in to adaptive async submit+reap on 3.2+ via `Session::set_async_reap(true)` (`dx_open_llm --async-reap`). `Session::run_chain` keeps matching intermediates on device using `SKIP_IN`/`SKIP_OUT` `EXEC_SYNC` plans and bounces incompatible encodings through host ([`session.rs`](../runtime/crates/dx-rt/src/session.rs), [`os.rs`](../runtime/crates/dx-uapi/src/os.rs), [ABI 4](https://github.com/XylolabsInc/dx-open-driver/blob/main/docs/interfaces.md#execution-abi)).
+`Session` defaults to synchronous execution (`EXEC_SYNC`/`EXEC_BATCH`, `DEFAULT_ASYNC_REAP = false`) on all driver versions. Callers can opt in to adaptive async submit+reap on 3.2+ via `Session::set_async_reap(true)` (`dx_open_llm --async-reap`, `dx_open_vlm --async-reap`, `dx_open_tts --async-reap`). `Session::run_chain` keeps matching intermediates on device using `SKIP_IN`/`SKIP_OUT` `EXEC_SYNC` plans and bounces incompatible encodings through host ([`session.rs`](../runtime/crates/dx-rt/src/session.rs), [`os.rs`](../runtime/crates/dx-uapi/src/os.rs), [ABI 4](https://github.com/XylolabsInc/dx-open-driver/blob/main/docs/interfaces.md#execution-abi)).
 
 ## Memory and ownership
 

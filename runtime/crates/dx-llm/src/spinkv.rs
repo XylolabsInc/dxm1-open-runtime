@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Zero-futex spinning worker pool for short-context per-row symmetric INT8-KV attention in 100% safe Rust.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -1253,6 +1253,7 @@ fn gemma4_attend_kv_range(
                 window,
                 hd,
                 1.0,
+                true,
                 &mut probs[..group * count],
                 os,
             ),
@@ -1267,6 +1268,7 @@ fn gemma4_attend_kv_range(
                 window,
                 hd,
                 1.0,
+                true,
                 &mut probs[..group * count],
                 os,
             ),
@@ -1281,11 +1283,11 @@ struct Gemma4SpinShared {
     parked: AtomicU32,
     stop: AtomicBool,
     panicked: AtomicBool,
-    kv_idx: AtomicU32,
-    pos: AtomicU32,
-    window: AtomicU32,
+    kv_idx: AtomicUsize,
+    pos: AtomicUsize,
+    window: AtomicUsize,
     mode: AtomicU32, // 0 = Fp32 (q-sharded), 1 = Bf16 (kv-sharded), 2 = Int8 (kv-sharded)
-    active: AtomicU32,
+    active: AtomicUsize,
     kv_store: Arc<Vec<RwLock<Gemma4LayerKv>>>,
     q_buf: Vec<AtomicU64>,
     o_buf: Vec<AtomicU64>,
@@ -1325,11 +1327,11 @@ impl Gemma4SpinPool {
             parked: AtomicU32::new(0),
             stop: AtomicBool::new(false),
             panicked: AtomicBool::new(false),
-            kv_idx: AtomicU32::new(0),
-            pos: AtomicU32::new(0),
-            window: AtomicU32::new(0),
+            kv_idx: AtomicUsize::new(0),
+            pos: AtomicUsize::new(0),
+            window: AtomicUsize::new(0),
             mode: AtomicU32::new(0),
-            active: AtomicU32::new(0),
+            active: AtomicUsize::new(0),
             kv_store,
             q_buf: (0..pairs).map(|_| AtomicU64::new(0)).collect(),
             o_buf: (0..pairs).map(|_| AtomicU64::new(0)).collect(),
@@ -1383,11 +1385,11 @@ impl Gemma4SpinPool {
         for (slot, pair) in s.q_buf[q0_end / 2..q_total / 2].iter().zip(q[q0_end..q_total].as_chunks::<2>().0) {
             slot.store(pack_f32x2(pair[0], pair[1]), Ordering::Relaxed);
         }
-        s.kv_idx.store(kv_idx as u32, Ordering::Relaxed);
-        s.pos.store(pos as u32, Ordering::Relaxed);
-        s.window.store(window as u32, Ordering::Relaxed);
+        s.kv_idx.store(kv_idx, Ordering::Relaxed);
+        s.pos.store(pos, Ordering::Relaxed);
+        s.window.store(window, Ordering::Relaxed);
         s.mode.store(mode, Ordering::Relaxed);
-        s.active.store(active as u32, Ordering::Relaxed);
+        s.active.store(active, Ordering::Relaxed);
         s.done.0.store(0, Ordering::Relaxed);
 
         self.epoch += 1;
@@ -1426,7 +1428,9 @@ impl Gemma4SpinPool {
         }
         drop(guard);
 
-        let target = (active - 1) as u32;
+        // Every spawned worker acknowledges every epoch so changing `active` across sliding/global
+        // layers cannot skew a worker's epoch counter or let it read torn parameters on the next call.
+        let target = self.workers.len() as u32;
         wait_workers_done(&s.done.0, &s.panicked, target, WORKER_WAIT_TIMEOUT, "dx-g4spin");
         for (pair, slot) in out[q0_end..q_total].as_chunks_mut::<2>().0.iter_mut().zip(&s.o_buf[q0_end / 2..q_total / 2]) {
             let (a, b) = unpack_f32x2(slot.load(Ordering::Relaxed));
@@ -1496,13 +1500,14 @@ fn gemma4_worker_loop(
             }
         }
         seen = s.epoch.0.load(Ordering::Acquire);
-        let active = s.active.load(Ordering::Relaxed) as usize;
+        let active = s.active.load(Ordering::Relaxed);
         if tid >= active {
+            s.done.0.fetch_add(1, Ordering::Release);
             continue;
         }
-        let kv_idx = s.kv_idx.load(Ordering::Relaxed) as usize;
-        let pos = s.pos.load(Ordering::Relaxed) as usize;
-        let window = s.window.load(Ordering::Relaxed) as usize;
+        let kv_idx = s.kv_idx.load(Ordering::Relaxed);
+        let pos = s.pos.load(Ordering::Relaxed);
+        let window = s.window.load(Ordering::Relaxed);
         let mode = s.mode.load(Ordering::Relaxed);
         let guard = s.kv_store[kv_idx].read().unwrap_or_else(|e| e.into_inner());
         let (hd, kvh) = (guard.hd, guard.kvh);
@@ -1773,5 +1778,49 @@ mod tests {
         });
         assert!(res.is_err(), "stalled completion loop must time out instead of hanging");
         assert!(t0.elapsed() < Duration::from_secs(1), "timeout detection took {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn gemma4_spin_pool_alternating_kvh_has_no_epoch_skew() {
+        let (heads, hd, slots) = (8usize, 64usize, 32usize);
+        let mut kv0 = Gemma4LayerKv::new(hd, 4, slots); // sliding: active = 4 on 4 threads
+        let mut kv1 = Gemma4LayerKv::new(hd, 2, slots); // global:  active = 2 on 4 threads
+        for dtype in [KvDtype::Bf16, KvDtype::Int8] {
+            kv0.set_dtype(dtype);
+            kv1.set_dtype(dtype);
+            for pos in 0..24 {
+                let k0: Vec<f32> = (0..4 * hd).map(|i| (((i * 7 + pos * 3) % 29) as f32 - 14.0) * 0.08).collect();
+                let v0: Vec<f32> = (0..4 * hd).map(|i| (((i * 11 + pos * 5) % 27) as f32 - 13.0) * 0.08).collect();
+                kv0.write_slot(pos % slots, &k0, &v0, dtype);
+                let k1: Vec<f32> = (0..2 * hd).map(|i| (((i * 13 + pos * 7) % 31) as f32 - 15.0) * 0.08).collect();
+                let v1: Vec<f32> = (0..2 * hd).map(|i| (((i * 17 + pos * 2) % 23) as f32 - 11.0) * 0.08).collect();
+                kv1.write_slot(pos % slots, &k1, &v1, dtype);
+            }
+            let store = Arc::new(vec![RwLock::new(kv0), RwLock::new(kv1)]);
+            let mut pool = Gemma4SpinPool::new(Arc::clone(&store), heads, hd, slots, 4).expect("gemma4 spin pool");
+            let mut probs_ref = vec![0.0f32; heads * slots];
+            let mut out_pool = vec![0.0f32; heads * hd];
+            let mut out_ref = vec![0.0f32; heads * hd];
+            for step in 0..200usize {
+                let kv_idx = step % 2;
+                let pos = 16 + (step % 8);
+                let q: Vec<f32> = (0..heads * hd).map(|i| (((i * 5 + step * 3) % 29) as f32 - 14.0) * 0.07).collect();
+                pool.attend(kv_idx, dtype, &q, pos, slots, &mut out_pool);
+                let guard = store[kv_idx].read().unwrap();
+                gemma4_attend_kv_range(&guard, dtype, heads, 0, guard.kvh, &q, pos, slots, &mut probs_ref, &mut out_ref);
+                for (i, (&got, &want)) in out_pool.iter().zip(&out_ref).enumerate() {
+                    assert_eq!(
+                        got.to_bits(),
+                        want.to_bits(),
+                        "epoch skew mismatch dtype={dtype:?} step={step} kv_idx={kv_idx} idx={i}"
+                    );
+                }
+            }
+            drop(pool);
+            // Re-extract layers for next dtype iteration.
+            let mut v = Arc::try_unwrap(store).unwrap();
+            kv1 = v.pop().unwrap().into_inner().unwrap();
+            kv0 = v.pop().unwrap().into_inner().unwrap();
+        }
     }
 }

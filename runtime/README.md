@@ -89,7 +89,7 @@ Flags:
 - Execution: `--fast` (ABI 3), `--spin-us N` (`0..2000`, default `250`; `2000` on 3.1.0+), `--no-batch`, `--async-reap` (ABI 4 on 3.2+), `--threads N` (bit-exact).
 - Sharing & plan: `--verify-shared-weights` (`DX_VERIFY_SHARED_WEIGHTS=1`, `READ_MEM` check in `dx_open_llm`/`dx_open_vlm`), `DX_NO_WEIGHT_SHARE=1`, `--plan` (offline LFM3 footprint).
 - Prefill & eval: `--prefill`, `--prefill-dir DIR` (swaps banks > ~3.82 GiB), `--trace`, `--continuation-only` (with `--prefill --trace`, prefills prompt only and traces continuation via decode), `--ref-topk DIR` (`.lp16`/`.arg` -> `<stem>.stats`), `--fp32 layers.f32` (`--lfm3`).
-- Math & KV: `--ignore-eos` (`--fixed-length`), `--temperature T --seed S` (`0` = greedy), `--compat-3.0`, `--fast-math` (~1e-5 rel rounding; keeps FP32 KV default), `--kv-dtype fp32|bf16|int8` (dense only; `bf16`/`int8` experimental; `--lfm3` is `fp32` only).
+- Math & KV: `--ignore-eos` (`--fixed-length`), `--temperature T --seed S` (`0` = greedy), `--compat-3.0`, `--fast-math` (~1e-5 rel rounding; keeps FP32 KV default), `--kv-dtype fp32|bf16|int8` (dense `dx_open_llm`, plus Gemma-4 and Qwen3-VL in `dx_open_vlm`; `bf16`/`int8` experimental pending KL verification; `--lfm3`, Qwen3.5, and Nemotron-H accept `fp32` only).
 - Profiling: `--profile TRACE.json`, `--profile-summary`, `--profile-json SUMMARY.json`, `--profile-label LABEL`, `--peak-bw-gbs GB/s` (Perfetto JSON + LPDDR5 roofline; no profiler clock calls or timing-state writes when omitted). Offline: `dx_open_prof report TRACE.json [--peak-bw-gbs GB/s]` or `python3 tools/dx_profile_report.py TRACE.json`.
 
 Pack layouts, host math, profiler span semantics, and C++ 3.0 parity/migration notes live in [docs/runtime-reference.md](../docs/runtime-reference.md).

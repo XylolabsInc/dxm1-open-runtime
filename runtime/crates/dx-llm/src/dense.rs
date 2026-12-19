@@ -240,6 +240,18 @@ pub fn fused_ffn(folder: &Path, d: &Dimensions) -> bool {
     fused_layers(folder, d).iter().any(|&f| f)
 }
 
+/// Whether `mega_path` ends at `h2` (`--no-final-norm`, outputting `d.width` floats instead of
+/// `d.qkv_width() + d.width`) and therefore needs a standalone `l{i+1}_qkv.dxnn` graph.
+/// Distinguishes DeepStack-boundary mega graphs from full fused mega graphs in packs that also ship
+/// standalone `l{i+1}_qkv.dxnn` files for `--prefill` or `DX_NO_MEGA=1`.
+fn mega_needs_standalone_next_qkv(mega_path: &Path, d: &Dimensions) -> bool {
+    let Ok(model) = dxnn::inspect(mega_path) else {
+        return false;
+    };
+    let out_elems: usize = model.outputs.iter().map(dxnn::Tensor::elements).sum();
+    out_elems > 0 && out_elems < d.width + d.qkv_width()
+}
+
 #[derive(Clone, Copy, Debug)]
 struct LayerGraphs {
     first: usize,
@@ -358,13 +370,14 @@ impl DecodePlan {
                 if fused_head && i + 1 == d.layers {
                     paths.push(fused_mega_path.clone());
                 } else {
-                    paths.push(file("mega"));
-                    if i + 1 < d.layers {
-                        let next_qkv_path = folder.join(format!("l{:02}_qkv.dxnn", i + 1));
-                        if next_qkv_path.is_file() {
-                            next_qkv = Some(paths.len());
-                            paths.push(next_qkv_path);
-                        }
+                    let mega_path = file("mega");
+                    let next_qkv_path = (i + 1 < d.layers)
+                        .then(|| folder.join(format!("l{:02}_qkv.dxnn", i + 1)))
+                        .filter(|p| p.is_file() && mega_needs_standalone_next_qkv(&mega_path, d));
+                    paths.push(mega_path);
+                    if let Some(p) = next_qkv_path {
+                        next_qkv = Some(paths.len());
+                        paths.push(p);
                     }
                 }
             } else {
@@ -427,9 +440,15 @@ fn balanced_scales(pack: &Path, d: &Dimensions, decode: &DecodePlan, pf: &Prefil
     let file = pack.join("balanced.f32");
     let bytes = file.metadata().map_err(|_| invalid(&file))?.len();
     let qkv = d.width + d.qkv_width();
+    let has_next_qkv = decode.layers.iter().any(|l| l.next_qkv.is_some());
     let standalone_qkvs = 1 + decode.layers.iter().filter(|l| l.next_qkv.is_some()).count();
     if decode.mega && pf.paths.is_empty() && bytes == 4 * (standalone_qkvs * qkv) as u64 {
         return Ok((positive(&file, standalone_qkvs * qkv)?, false));
+    }
+    if has_next_qkv {
+        return Err(Error::invalid(
+            "DeepStack-boundary mega packs with standalone next-layer QKV require compact standalone-QKV balanced.f32 and cannot use full-table / --prefill scales",
+        ));
     }
     let compact = (decode.ffn2 || (decode.mega && pf.ffn2))
         && (pf.paths.is_empty() || pf.ffn2)
@@ -1537,7 +1556,7 @@ impl Decoder {
             let next_qkv = self.decode.layers[i].next_qkv;
             let from_mega = i != 0 && self.decode.layers[i - 1].next_qkv.is_none();
             // Fast path: zero-copy handoff directly from previous layer's DMA output to current layer's DMA input!
-            if zero_copy && next_qkv.is_none() && (from_mega || self.qkv_scales.is_empty()) {
+            if zero_copy && next_qkv.is_none() && (from_mega || (self.qkv_scales.is_empty() && self.qkv_bias.is_empty())) {
                 let o_scale =
                     if self.mega_o_scales.is_empty() { &[][..] } else { &self.mega_o_scales[i * q..(i + 1) * q] };
                 let row = &self.rotary[position * hd..(position + 1) * hd];
@@ -4000,8 +4019,8 @@ mod tests {
     }
 
     #[test]
-    fn decode_plan_and_balanced_scales_support_split_mega_deepstack_boundaries() {
-        let (p, mut d) = tiny_pack("split-mega-plan");
+    fn decode_plan_and_balanced_scales_support_deepstack_boundary_mega() {
+        let (p, mut d) = tiny_pack("deepstack-mega-plan");
         d.layers = 5;
         d.width = 4;
         d.heads = 2;
@@ -4010,36 +4029,46 @@ mod tests {
         d.vocab = 8;
         d.shard = 4;
         d.convolution = vec![false; 5];
-        for name in [
-            "l00_qkv.dxnn",
-            "l00_mega.dxnn",
-            "l01_qkv.dxnn",
-            "l01_mega.dxnn",
-            "l02_qkv.dxnn",
-            "l02_mega.dxnn",
-            "l03_qkv.dxnn",
-            "l03_mega.dxnn",
-            "l04_mega.dxnn",
-            "head00.dxnn",
-            "head01.dxnn",
-        ] {
-            p.write(name, vec![0u8; 4]);
+        let qkv_w = d.qkv_width();
+        let mega_in = d.query_width() + d.width;
+        let mega_full_out = qkv_w + d.width;
+        for i in 0..4 {
+            write_dxnn(&p.0.join(format!("l{i:02}_qkv.dxnn")), 1, d.width, qkv_w, b"q", 960);
         }
+        // Layers 0..=2 are DeepStack-boundary (--no-final-norm, output = d.width);
+        // layer 3 is a fused mega (output = qkv + width), even if l04_qkv.dxnn also exists on disk!
+        for i in 0..3 {
+            write_dxnn(&p.0.join(format!("l{i:02}_mega.dxnn")), 1, mega_in, d.width, b"m", 960);
+        }
+        write_dxnn(&p.0.join("l03_mega.dxnn"), 1, mega_in, mega_full_out, b"m", 960);
+        write_dxnn(&p.0.join("l04_qkv.dxnn"), 1, d.width, qkv_w, b"q", 960);
+        write_dxnn(&p.0.join("l04_mega.dxnn"), 1, mega_in, d.width, b"m", 960);
+        write_dxnn(&p.0.join("head00.dxnn"), 1, d.width, d.shard, b"h", 960);
+        write_dxnn(&p.0.join("head01.dxnn"), 1, d.width, d.shard, b"h", 960);
+
         let plan = DecodePlan::build(&p.0, &d, true, true);
         assert!(plan.mega && !plan.split_mega && !plan.hybrid_mega);
         assert_eq!(plan.layers[0].next_qkv, Some(2));
         assert_eq!(plan.layers[1].next_qkv, Some(4));
         assert_eq!(plan.layers[2].next_qkv, Some(6));
+        // l03_mega outputs qkv + width, so l04_qkv.dxnn must NOT be added as next_qkv.
         assert_eq!(plan.layers[3].next_qkv, None);
         assert_eq!(plan.layers[4].next_qkv, None);
         assert_eq!(plan.head_offset, 9);
         assert_eq!(plan.paths.len(), 11);
 
-        let qkv = d.width + d.qkv_width();
+        let qkv = d.width + qkv_w;
         let bytes: Vec<u8> = vec![1.0f32; 4 * qkv].into_iter().flat_map(f32::to_le_bytes).collect();
         p.write("balanced.f32", bytes);
         let (scales, compact) = balanced_scales(&p.0, &d, &plan, &PrefillPlan::default()).unwrap();
         assert!(!compact);
         assert_eq!(scales.len(), 4 * qkv);
+
+        // Full-table / --prefill scales with standalone next_qkv must be rejected explicitly.
+        let full_bytes: Vec<u8> = vec![1.0f32; d.scale_count(false)].into_iter().flat_map(f32::to_le_bytes).collect();
+        p.write("balanced.f32", full_bytes);
+        let pf = PrefillPlan { paths: vec![p.0.join("l00_qkv.dxnn")], ffn2: false };
+        assert!(balanced_scales(&p.0, &d, &plan, &pf).is_err());
+        assert!(balanced_scales(&p.0, &d, &plan, &PrefillPlan::default()).is_err());
     }
 }

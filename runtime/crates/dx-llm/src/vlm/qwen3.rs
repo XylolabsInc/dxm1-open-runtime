@@ -113,6 +113,7 @@ fn attention(
                     ctx,
                     hd,
                     scale,
+                    fast,
                     gp,
                     os,
                 );
@@ -158,6 +159,7 @@ fn attention(
                     ctx,
                     hd,
                     scale,
+                    fast,
                     gp,
                     os,
                 );

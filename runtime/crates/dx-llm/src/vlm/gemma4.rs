@@ -764,6 +764,7 @@ fn attention(
                     window,
                     hd,
                     1.0,
+                    fast,
                     &mut probs[..group * count],
                     &mut out[g * group * hd..(g + 1) * group * hd],
                 );
@@ -782,6 +783,7 @@ fn attention(
                     window,
                     hd,
                     1.0,
+                    fast,
                     &mut probs[..group * count],
                     &mut out[g * group * hd..(g + 1) * group * hd],
                 );
